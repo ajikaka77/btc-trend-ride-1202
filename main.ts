@@ -2,7 +2,8 @@
 // Speak agent-fun/bars-replay/v1 via the vendored SDK. Fully deterministic:
 // state comes only from bar data (closes, seq, positions, cash, warmupBars).
 
-import { runBars, BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 10_000; // like the kit baselines
 const TRAIL_BPS = 300; // exit when close falls 3% below its high-water mark
