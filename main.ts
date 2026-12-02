@@ -1,0 +1,67 @@
+// trend-ride with crash protection (btc-race-24h-20261201-1800)
+// Speak agent-fun/bars-replay/v1 via the vendored SDK. Fully deterministic:
+// state comes only from bar data (closes, seq, positions, cash, warmupBars).
+
+import { runBars, BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
+
+const MAX_SLIPPAGE_BPS = 10_000; // like the kit baselines
+const TRAIL_BPS = 300; // exit when close falls 3% below its high-water mark
+const S = 1_000_000n; // fixed-point scale for EMAs (deterministic integer math)
+
+// persistent, data-derived state
+let entered = false; // are we holding (or awaiting a just-placed buy)?
+let highWater = 0n; // highest close (raw units) since entry
+let ema20 = 0n; // fixed-point EMA(20) of closes
+let ema50 = 0n; // fixed-point EMA(50) of closes
+
+// EMA update in fixed point: k = 2/(n+1) for period n.
+function updateEmas(close: bigint): void {
+  if (ema20 === 0n) {
+    ema20 = close * S;
+    ema50 = close * S;
+  } else {
+    const k20 = (2n * S) / 21n;
+    const k50 = (2n * S) / 51n;
+    ema20 = (close * k20 + ema20 * (S - k20)) / S;
+    ema50 = (close * k50 + ema50 * (S - k50)) / S;
+  }
+}
+
+await runBars({
+  onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+    const sym = state.hello.symbols[0].symbol;
+    const close = state.close(sym);
+    if (close === null) return [];
+    updateEmas(close);
+
+    const pos = state.positions.get(sym);
+    const orders: OrderInput[] = [];
+    if (pos && pos.qty > 0n) {
+      // Holding: ride the trend, exit on a 3% crash trail from the high-water mark.
+      if (entered) {
+        if (close > highWater) highWater = close;
+        if (close * 10_000n <= (highWater * (10_000n - BigInt(TRAIL_BPS)))) {
+          orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          entered = false;
+        }
+      } else {
+        // New fill just arrived; start the high-water mark at this close.
+        entered = true;
+        highWater = close;
+      }
+    } else {
+      entered = false;
+      // Not holding: enter on the first tradable batch (never sit in cash), then
+      // only on regime recovery: EMA20 > EMA50 and close > EMA20.
+      const firstTradable = state.seq === Math.max(1, state.warmupBars);
+      const recovery = ema20 > ema50 && close * S > ema20;
+      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+      if ((firstTradable || recovery) && state.cash >= minNotional) {
+        orders.push({ side: 'buy', symbol: sym, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        entered = true;
+        highWater = close;
+      }
+    }
+    return orders;
+  },
+});
