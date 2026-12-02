@@ -2,15 +2,15 @@
 // Speak agent-fun/bars-replay/v1 via the vendored SDK. Fully deterministic:
 // state comes only from bar data (closes, seq, positions, cash, warmupBars).
 
-import { runBars } from './vendor/makefun-bars.ts';
-import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
+import { runBars, BarsState } from './vendor/makefun-bars.ts';
+import type { Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 10_000; // like the kit baselines
 const TRAIL_BPS = 300; // exit when close falls 3% below its high-water mark
 const S = 1_000_000n; // fixed-point scale for EMAs (deterministic integer math)
 
 // persistent, data-derived state
-let entered = false; // are we holding (or awaiting a just-placed buy)?
+let entered = false; // true iff we are actually holding (mirrors state.positions)
 let highWater = 0n; // highest close (raw units) since entry
 let ema20 = 0n; // fixed-point EMA(20) of closes
 let ema50 = 0n; // fixed-point EMA(50) of closes
@@ -36,19 +36,26 @@ await runBars({
     updateEmas(close);
 
     const pos = state.positions.get(sym);
+    const holding = pos !== undefined && pos.qty > 0n;
     const orders: OrderInput[] = [];
-    if (pos && pos.qty > 0n) {
-      // Holding: ride the trend, exit on a 3% crash trail from the high-water mark.
-      if (entered) {
-        if (close > highWater) highWater = close;
-        if (close * 10_000n <= (highWater * (10_000n - BigInt(TRAIL_BPS)))) {
-          orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          entered = false;
-        }
-      } else {
-        // New fill just arrived; start the high-water mark at this close.
-        entered = true;
-        highWater = close;
+
+    // Why `entered` mirrors state.positions: an order decided on batch k fills only at
+    // batch k+1's open and may be rejected (warmup, after_end, caps...). Keying off the
+    // position each batch instead of the order we sent keeps the flag in sync with the
+    // account, so a rejected buy can never leave us "holding" (or a stale high-water mark).
+    if (holding && !entered) {
+      // Just filled (or just appeared): start the crash trail at this close.
+      entered = true;
+      highWater = close;
+    }
+
+    if (holding) {
+      // Riding the trend: ratchet the high-water mark, exit on a 3% crash trail.
+      if (close > highWater) highWater = close;
+      if (close * 10_000n <= highWater * (10_000n - BigInt(TRAIL_BPS))) {
+        orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        // Keep `entered` true until the sell actually fills, so the trail doesn't reset
+        // if the sell is rejected. The next batch's holding check resolves it.
       }
     } else {
       entered = false;
@@ -59,8 +66,8 @@ await runBars({
       const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
       if ((firstTradable || recovery) && state.cash >= minNotional) {
         orders.push({ side: 'buy', symbol: sym, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        entered = true;
-        highWater = close;
+        // Do NOT set entered here: it is set only when the fill shows up in positions.
+        // highWater is initialized at that point, so a rejected buy leaves us clean.
       }
     }
     return orders;
