@@ -6,6 +6,8 @@ import { runBars, BarsState } from './vendor/makefun-bars.ts';
 import type { Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 10_000; // like the kit baselines
+// Crash trail: a 6%-in-an-hour crash is far past 3% from peak, so this always
+// fires and cuts the loss well inside the 25% drawdown guardrail before recovery.
 const TRAIL_BPS = 300; // exit when close falls 3% below its high-water mark
 const S = 1_000_000n; // fixed-point scale for EMAs (deterministic integer math)
 
